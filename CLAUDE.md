@@ -65,9 +65,10 @@ Why both: an `unparsed` `high` is the classic near-miss pattern (def fits, wordp
 ## CLI cheat sheet
 
 ```bash
-# Parse + reconstruct
-uv run xsolver parse_image parse --image X.jpg --output-dir DIR --rows 15 --cols 15
-uv run xsolver parse_image reconstruct --specs-json specs.json  # fallback when photo is distorted
+# Parse: build puzzle.json from a W/B grid map + clue list (primary path)
+uv run xsolver parse_image from-grid-map --output-dir DIR \
+    --map-file grid.txt --clues-json clues.json --title "..."
+uv run xsolver parse_image reconstruct --specs-json specs.json  # alt: positions+lengths instead of W/B map
 uv run xsolver parse_image set-clues --updates-json X.json
 uv run xsolver state init --puzzle-dir DIR
 
@@ -109,7 +110,7 @@ uv run xsolver watch --puzzle-dir DIR
 - `src/xsolver/state.py` — `Puzzle` / `State` / `Attempt` dataclasses (Attempt carries `wordplay_strength`), `propose` (unlocked append), `record` / `promote_candidates` / `retract` (locked), `acquire_puzzle_lock`.
 - `src/xsolver/commit.py` — `run_wave`: reads attempts, picks HIGHEST-confidence attempt per clue (not latest — a late `low` propose must not shadow an earlier `high`), commits non-conflicting set, writes letters.
 - `src/xsolver/reassess.py` — `list_stale` (pattern changed since last attempt), `list_impossible` (three buckets: `impossible`, `likely_proper_noun`, `multi_word_unchecked`; `committed_crossings` pre-sorted weakest-wordplay-first).
-- `src/xsolver/parse_image.py` — OpenCV grid detection with auto-tune; `validate_grid` (symmetry + min-word-length); `reconstruct_from_clues` fallback using number positions.
+- `src/xsolver/parse_image.py` — `parse_grid_map` (text W/B → 2D grid) + `build_puzzle_from_grid_map` (primary path: grid map + clue text → puzzle.json, derives numbering/lengths). `validate_grid` (symmetry + min-word-length). `reconstruct_from_clues` (alt path: per-clue positions + lengths). No image processing — Claude reads the grid via vision and emits the W/B map.
 - `src/xsolver/helpers.py` — `match_pattern` (LRU-cached per-process), `anagram`, `check_word`, `check_phrase`, `contains_word`, `deletion`. These are the subagents' wordplay toolkit; called via `uv run xsolver helpers <op>` (under the `xsolver *` allowlist, no permission prompt). The CLI wrapper lives in `cli.py::_helpers_main` and prints JSON.
 - `src/xsolver/render.py` — grid display, summary, HTML export, `next_batch` picker (sort by % pattern known).
 - `src/xsolver/watch.py` — polls `state.json` mtime and tails `history.jsonl` in a second terminal.
@@ -120,9 +121,11 @@ uv run xsolver watch --puzzle-dir DIR
 - `promote_candidates` is idempotent per (clue, answer, confidence) — higher tiers can re-promote to upgrade, but same tier is a no-op.
 - The lock is a `flock` on `.puzzle.lock` inside the puzzle dir. Don't hold it across subagent dispatch.
 
-## Parser fragility (known)
+## Parsing (vision-based)
 
-`detect_grid_bbox` + equal-division `classify_cells` can't recover from newspaper-photo perspective distortion. `parse_puzzle` validates (`validate_grid`) and raises `GridValidationError` on failure. Fallback path: read number positions off the image yourself and call `reconstruct_from_clues` with a `clue_specs.json`. This is the robust path for any photo that isn't a flat scan.
+There is no OpenCV pipeline. Claude reads the cropped grid image directly and emits a W/B map (one line per row, `W` for white, `B` for black — case-insensitive; `.`/`#` also accepted). `parse_image from-grid-map` takes that map plus a clue list (`{number, direction, text, enumeration?}`) and produces puzzle.json — numbering, run lengths, and start positions are derived from the grid. The slow/flaky bbox-detection step that used to fail on newspaper-photo perspective distortion is gone.
+
+If you need to produce the W/B map by eye and the full image is downsampled, use `xsolver image crop` to slice the grid into 2-row strips at native resolution and read each strip separately.
 
 ## Stuck-unsticking
 

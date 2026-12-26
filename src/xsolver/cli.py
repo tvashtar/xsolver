@@ -229,23 +229,30 @@ def _parse_image_main(argv: list[str]) -> int:
     from xsolver.parse_image import (
         GridValidationError,
         build_puzzle_from_clues,
-        parse_puzzle,
+        build_puzzle_from_grid_map,
+        parse_grid_map,
         set_clues_from_json,
     )
 
-    p = argparse.ArgumentParser(prog="python -m xsolver.parse_image")
+    p = argparse.ArgumentParser(prog="xsolver parse_image")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pa = sub.add_parser("parse")
-    pa.add_argument("--image", required=True)
-    pa.add_argument("--output-dir", required=True)
-    pa.add_argument("--rows", type=int, required=True)
-    pa.add_argument("--cols", type=int, required=True)
-    pa.add_argument("--title", default="")
-    pa.add_argument(
-        "--no-strict", action="store_true",
-        help="Skip grid validation (for debugging a known-bad parse)",
+    fg = sub.add_parser(
+        "from-grid-map",
+        help="Build puzzle.json from a W/B grid map plus clue text (primary path)",
     )
+    fg.add_argument("--output-dir", required=True)
+    fg.add_argument(
+        "--map-file", required=True,
+        help="Text file: one row per line, W/. for white and B/# for black "
+             "(case-insensitive). Blank lines ignored.",
+    )
+    fg.add_argument(
+        "--clues-json", required=True,
+        help="JSON list of {number, direction, text, enumeration?}. "
+             "Lengths and positions are derived from the grid map.",
+    )
+    fg.add_argument("--title", default="")
 
     sc = sub.add_parser("set-clues")
     sc.add_argument("--output-dir", required=True)
@@ -256,7 +263,8 @@ def _parse_image_main(argv: list[str]) -> int:
 
     rc = sub.add_parser(
         "reconstruct",
-        help="Build puzzle.json from a clue-specs JSON when image parsing fails",
+        help="Build puzzle.json from a clue-specs JSON (positions + lengths). "
+             "Alternative to from-grid-map when you have positions but not a W/B map.",
     )
     rc.add_argument("--output-dir", required=True)
     rc.add_argument("--rows", type=int, required=True)
@@ -269,25 +277,21 @@ def _parse_image_main(argv: list[str]) -> int:
     )
 
     args = p.parse_args(argv)
-    if args.cmd == "parse":
+    if args.cmd == "from-grid-map":
+        map_text = Path(args.map_file).read_text()
+        clue_texts = json.loads(Path(args.clues_json).read_text())
         try:
-            parse_puzzle(
-                image_path=Path(args.image),
+            grid = parse_grid_map(map_text)
+            build_puzzle_from_grid_map(
                 output_dir=Path(args.output_dir),
-                rows=args.rows,
-                cols=args.cols,
+                grid=grid,
+                clue_texts=clue_texts,
                 title=args.title,
-                strict=not args.no_strict,
             )
-        except GridValidationError as exc:
+        except (GridValidationError, ValueError, KeyError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
-            print(
-                "HINT: read the clue-start numbers off the image and call "
-                "`python -m xsolver.parse_image reconstruct --specs-json ...`",
-                file=sys.stderr,
-            )
             return 3
-        print(f"Wrote {args.output_dir}/puzzle.json")
+        print(f"Wrote {args.output_dir}/puzzle.json (from grid map)")
         return 0
     if args.cmd == "set-clues":
         updates = json.loads(Path(args.updates_json).read_text())

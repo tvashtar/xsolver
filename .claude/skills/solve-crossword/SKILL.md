@@ -53,7 +53,7 @@ crosswords/<puzzle_name>/
   clues.jpg    # OR clues.txt / clues.rtf — separate from the grid
 ```
 
-When the user has set up the folder this way, `<image>` in the rest of this skill refers to `grid.jpg`. Skip the bbox-detection failure mode entirely (Step 1b becomes rare), and read clue text directly from `clues.jpg` or `clues.txt` in Step 2. This convention removes the two slowest/flakiest parts of a fresh solve and is worth a one-line nudge if the user dropped a single full-page photo: "Want me to wait while you crop the grid out separately? It'll save a few minutes."
+When the user has set up the folder this way, `grid.jpg` is what you'll read in Step 1 and `clues.jpg`/`clues.txt` is what you'll transcribe in Step 2. If the user dropped a single full-page photo, nudge: "Want me to wait while you crop the grid out separately? It'll save a few minutes."
 
 **Fallback layout:** if the user provides a single image at `<image>`:
 
@@ -62,7 +62,7 @@ PUZZLE_DIR="$(dirname <image>)/$(basename <image> .jpg)"
 mkdir -p "$PUZZLE_DIR"
 ```
 
-If `$PUZZLE_DIR/state.json` already exists and the user did NOT pass `--reset`, skip to Step 3 — the run is being resumed. If the user DID pass `--reset`, run `uv run xsolver state reset --puzzle-dir "$PUZZLE_DIR" --init` to wipe the prior solve artefacts (state/guesses/history/lock) while preserving `puzzle.json` and `clues.png` — this avoids re-parsing the image and re-auditing the clue text.
+If `$PUZZLE_DIR/state.json` already exists and the user did NOT pass `--reset`, skip to Step 6 — the run is being resumed. If the user DID pass `--reset`, run `uv run xsolver state reset --puzzle-dir "$PUZZLE_DIR" --init` to wipe the prior solve artefacts (state/guesses/history/lock) while preserving `puzzle.json` — this avoids re-parsing the image and re-auditing the clue text.
 
 **Reading photos at full resolution.** The Read tool downsamples large images, which can render newspaper-grain clue text unreadable (and once you've seen the downsampled view, it's tempting to tell the user "the image is blurry" when it isn't). When clue text or grid numbers look fuzzy, do NOT just re-Read the same file — crop sections at full resolution and read each crop separately:
 
@@ -71,68 +71,81 @@ uv run xsolver image size --in <path>                                      # che
 uv run xsolver image crop --in <path> --bbox x0,y0,x1,y1 --out /tmp/section.jpg
 ```
 
-Then `Read /tmp/section.jpg`. A 4000×3000 photo cropped to a 1500×2000 region of clues reads at full sharpness. Apply this whenever you'd otherwise complain about resolution — for grid number-counting, clue text transcription, or verifying black-square positions in Step 1b.
+Then `Read /tmp/section.jpg`. A 4000×3000 photo cropped to a 1500×2000 region of clues reads at full sharpness. Apply this whenever you'd otherwise complain about resolution — for clue text transcription or producing the W/B grid map in Step 1.
 
-### Step 1 — Parse the image
+### Step 1 — Read the grid image and emit a W/B map
+
+You read the grid image yourself and produce a multi-line W/B map (one line per row; `W` for white, `B` for black; case-insensitive; `.`/`#` also accepted). There is no OpenCV pipeline — Claude is the parser.
+
+If the user didn't tell you the grid size, count rows and columns from the image. Most Times cryptics are 15×15; American puzzles vary.
+
+**At full image resolution, cell shading often blurs together after the Read tool downsamples.** When that happens, crop the grid into 2-row strips and read each strip separately:
 
 ```bash
-uv run xsolver parse_image parse \
-  --image <image> --output-dir "$PUZZLE_DIR" \
-  --rows <N> --cols <N> --title "<title>"
+uv run xsolver image size --in <grid-image>
+# e.g. for a 1609×2050 image with 13 rows: each row ≈ 158px, crop 2 rows at a time
+for i in 0 2 4 6 8 10 12; do
+  y0=$((i*158)); y1=$(((i+2)*158))
+  uv run xsolver image crop --in <grid-image> --bbox 0,$y0,<img_w>,$y1 --out /tmp/rr_$i.jpg
+done
 ```
 
-If the user didn't tell you the grid size, read the image yourself and count. Most Times cryptics are 15×15.
+Then `Read` each strip and write down its W/B characters. This is fast and accurate — at ~150px/row each cell is unambiguous.
 
-**The parser validates the grid (180° symmetry + no sub-3-letter runs) before writing.** If it exits non-zero with a `GridValidationError`, the photo likely has perspective distortion or the auto-detected bbox was off. **Do not retry the same command.** Before falling back to Step 1b (which is slow and prone to subagent hallucination of the black-square map), **ask the user for a tighter crop** — a JPG containing just the grid, no surrounding clue text or page margins. A clean grid-only image often parses on the first try; the previous failure was usually bbox detection getting confused by adjacent print. Only proceed to Step 1b if the user can't provide a better crop or the cropped image still fails.
+Write the map to `$PUZZLE_DIR/grid_map.txt`, one row per line. Example for the May 3 puzzle:
 
-### Step 1b — Fallback: reconstruct the grid from clue-start positions
+```
+WWWBBWWWBWWWW
+WWWWBWWWBWWWW
+WWWWBWWWBWWWW
+...
+```
 
-When `parse` fails, read the image yourself and build a spec file. Each clue-start cell shows its number in the top-left; record `(row, col)` 0-indexed for each.
+### Step 2 — Read the clue list and write `clues.json`
 
-1. Write `$PUZZLE_DIR/clue_specs.json` as a list like:
-   ```json
-   [
-     {"number": 1, "direction": "across", "length": 13, "row": 0, "col": 0,
-      "text": "Board deal", "enumeration": [13]},
-     {"number": 1, "direction": "down", "length": 14, "row": 0, "col": 0,
-      "text": "On which a Bow Street Runner might be laid?",
-      "enumeration": [6, 3, 5]},
-     ...
-   ]
-   ```
-   (`length` is the total letter count = sum of enumeration.)
-2. Reconstruct:
-   ```bash
-   uv run xsolver parse_image reconstruct \
-     --output-dir "$PUZZLE_DIR" --rows <N> --cols <N> \
-     --title "<title>" --specs-json "$PUZZLE_DIR/clue_specs.json"
-   ```
-   This runs the same `validate_grid` checks and errors out if the spec is internally inconsistent (e.g. a clue's position conflicts with another's extent).
-3. If reconstruction succeeded you can skip Step 2's `set-clues` call — `reconstruct` already populated text/enumeration from the spec.
+Read `clues.jpg` / `clues.txt` (or the original image if no separate clues file) and transcribe the clue list into JSON. Each entry is `{number, direction, text, enumeration?}`:
 
-### Step 2 — Audit the clue text (you read the image)
+```json
+[
+  {"number": 1, "direction": "across", "text": "Board deal", "enumeration": [13]},
+  {"number": 1, "direction": "down",
+   "text": "On which a Bow Street Runner might be laid?", "enumeration": [6, 3, 5]},
+  ...
+]
+```
 
-1. Read the original image (via the Read tool) AND `$PUZZLE_DIR/clues.png`.
-2. Transcribe the clue list into a mapping: `{clue_id: {"text": "...", "enumeration": [...]}}`. Each clue's text ends with an enumeration in parentheses, e.g. `(6,3,5)` → `[6,3,5]`.
-3. Write the mapping to `$PUZZLE_DIR/clue_updates.json`.
-4. Apply it:
-   ```bash
-   uv run xsolver parse_image set-clues \
-     --output-dir "$PUZZLE_DIR" --updates-json "$PUZZLE_DIR/clue_updates.json"
-   ```
-5. Render the grid and sanity-check against the image:
-   ```bash
-   uv run xsolver render --puzzle-dir "$PUZZLE_DIR"
-   ```
-   If the shape still looks wrong at this point — after `parse` (or `reconstruct`) has already passed `validate_grid` — it means either your clue-text transcription is wrong or the number-positions in the spec file are wrong. Re-read the image before proceeding.
+For British cryptics the enumeration in parentheses at the end of the clue is load-bearing — record it. For American puzzles enumeration is optional (defaults to the run length).
 
-### Step 3 — Initialise state if not already
+### Step 3 — Build puzzle.json
+
+```bash
+uv run xsolver parse_image from-grid-map --output-dir "$PUZZLE_DIR" \
+  --map-file "$PUZZLE_DIR/grid_map.txt" \
+  --clues-json "$PUZZLE_DIR/clues.json" \
+  --title "<title>"
+```
+
+This validates the grid (180° symmetry + no sub-3-letter runs), derives every clue's start position and length from the W/B layout, attaches the clue text you provided, and writes `puzzle.json`.
+
+If validation fails, the W/B map is wrong — re-check the image (typically a row was misread). The error message names the specific symmetry mismatch or short-run problem to help you locate it.
+
+If you instead have positions and lengths but not a W/B map, the alternate `parse_image reconstruct --specs-json …` path is still available — see CLAUDE.md.
+
+### Step 4 — Render and sanity-check
+
+```bash
+uv run xsolver render --puzzle-dir "$PUZZLE_DIR"
+```
+
+Confirm the rendered black-square layout matches the photograph before proceeding.
+
+### Step 5 — Initialise state if not already
 
 ```bash
 test -f "$PUZZLE_DIR/state.json" || uv run xsolver state init --puzzle-dir "$PUZZLE_DIR"
 ```
 
-### Step 4 — Initial solve wave (parallel subagents)
+### Step 6 — Initial solve wave (parallel subagents)
 
 **Don't reason through all clues yourself** — that is what makes this step hang. Instead, dispatch subagents in parallel. A human solver has two distinct modes and you should too: a one-shot **seed scan** across all clues, followed by iterative **neighborhood expansion** from what landed.
 
@@ -217,7 +230,7 @@ Running the four steps separately (`state promote`, `commit wave`, `reassess imp
 uv run xsolver state candidates --puzzle-dir "$PUZZLE_DIR" --clue 6D
 ```
 
-### Step 5 — Reassess wave
+### Step 7 — Reassess wave
 
 ```bash
 uv run xsolver reassess list --puzzle-dir "$PUZZLE_DIR"
@@ -225,7 +238,7 @@ uv run xsolver reassess list --puzzle-dir "$PUZZLE_DIR"
 
 For each stale clue returned, **first** re-run `state promote` — a candidate that was pattern-incompatible before may now fit. Then `commit wave`. Only if those two don't make progress do you dispatch fresh subagents for the stale clues (same template as Step 4, but pass the updated pattern and the full candidate list). Loop until both reassess is empty AND a commit wave produced zero new commits.
 
-### Step 6 — Hard-clue phase
+### Step 8 — Hard-clue phase
 
 List remaining unsolved clues:
 
@@ -250,7 +263,7 @@ Subagents write candidates via `state propose` exactly like Step 4. After each b
 
 No Hail Mary: don't keep dispatching subagents once the phase plateaus.
 
-### Step 7 — Report
+### Step 9 — Report
 
 ```bash
 uv run xsolver render --puzzle-dir "$PUZZLE_DIR"
